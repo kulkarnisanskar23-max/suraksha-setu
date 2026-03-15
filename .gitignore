@@ -27,3 +27,16 @@ dist-ssr
 *.zip
 suraksha-setu-21-main/
 tmp_*.js
+
+# Environment variables
+.env
+.env.tmp
+
+# Build and temporary files
+build_error.txt
+lint_output.txt
+projects.json
+projects.txt
+
+# Supabase
+supabase/.temp/

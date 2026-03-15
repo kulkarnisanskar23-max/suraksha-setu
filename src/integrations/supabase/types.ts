@@ -132,6 +132,38 @@ export type Database = {
           },
         ]
       }
+      access_requests: {
+        Row: {
+          id: string
+          share_link_id: string
+          requester_ip: string | null
+          status: string
+          created_at: string
+        }
+        Insert: {
+          id?: string
+          share_link_id: string
+          requester_ip?: string | null
+          status?: string
+          created_at?: string
+        }
+        Update: {
+          id?: string
+          share_link_id?: string
+          requester_ip?: string | null
+          status?: string
+          created_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "access_requests_share_link_id_fkey"
+            columns: ["share_link_id"]
+            isOneToOne: false
+            referencedRelation: "share_links"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       security_logs: {
         Row: {
           created_at: string

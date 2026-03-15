@@ -6,9 +6,21 @@ let model: any = null;
 
 async function loadModel() {
   if (!model) {
-    await tf.ready();
-    await tf.setBackend('webgl');
-    model = await nsfw.load();
+    try {
+      await tf.ready();
+      await tf.setBackend('webgl');
+      
+      // Add a timeout to model loading to prevent hanging
+      const loadPromise = nsfw.load();
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('NSFW model load timeout')), 5000)
+      );
+      
+      model = await Promise.race([loadPromise, timeoutPromise]);
+    } catch (e) {
+      console.warn('NSFW model loading failed, continuing without scanner:', e);
+      throw e;
+    }
   }
   return model;
 }

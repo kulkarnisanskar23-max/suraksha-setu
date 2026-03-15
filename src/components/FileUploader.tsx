@@ -1,22 +1,29 @@
 import { useState, useRef, useCallback } from 'react';
-import { Upload, File, AlertTriangle, CheckCircle, Loader2, X, Shield, Clock, Hash, Lock } from 'lucide-react';
+import {
+  Upload, File, AlertTriangle, CheckCircle, Loader2, X, Shield, Clock,
+  Hash, Lock, Fingerprint, Activity, ShieldCheck, Zap, ShieldAlert,
+  Link2, Ban, AlertOctagon
+} from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/context/AuthContext';
 import { useLocale } from '@/context/LocaleContext';
 import { encryptFile } from '@/lib/encryption';
-import { scanFile } from '@/lib/fileScanner';
+import { scanFile, scanUrl } from '@/lib/fileScanner';
 import { scanImageForNudity } from '@/lib/nsfwScanner';
 import { hashPassword } from '@/lib/encryption';
 import { playSiren } from '@/lib/audioEffects';
-import { setRecipientPermissions } from '@/lib/localPermissions';
+import { setRecipientPermissions, encodePermissions } from '@/lib/localPermissions';
+import { toast } from 'sonner';
 
 type ExpiryOption = '10min' | '1hour' | '24hours' | 'never';
+type ScanStatusType = 'idle' | 'scanning' | 'safe' | 'blocked' | 'illegal';
+type ActiveTab = 'file' | 'link';
 
 const EXPIRY_OPTIONS: { value: ExpiryOption; label: string }[] = [
-  { value: '10min', label: '10 Minutes' },
+  { value: '10min', label: '10 Min' },
   { value: '1hour', label: '1 Hour' },
   { value: '24hours', label: '24 Hours' },
-  { value: 'never', label: 'Never' },
+  { value: 'never', label: 'Infinite' },
 ];
 
 function getExpiryDate(option: ExpiryOption): Date | null {
@@ -32,6 +39,7 @@ function getExpiryDate(option: ExpiryOption): Date | null {
 interface UploadResult {
   shareUrl: string;
   token: string;
+  type: 'file' | 'link';
 }
 
 interface FileUploaderProps {
@@ -41,73 +49,144 @@ interface FileUploaderProps {
 export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
   const { user } = useAuth();
   const { t } = useLocale();
+  const [activeTab, setActiveTab] = useState<ActiveTab>('file');
+
+  // File state
   const [dragOver, setDragOver] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [scanStatus, setScanStatus] = useState<ScanStatusType>('idle');
+  const [scanMessage, setScanMessage] = useState('');
+
+  // Link state
+  const [linkInput, setLinkInput] = useState('');
+  const [linkScanStatus, setLinkScanStatus] = useState<ScanStatusType>('idle');
+  const [linkScanMessage, setLinkScanMessage] = useState('');
+
+  // Shared settings
   const [password, setPassword] = useState('');
   const [expiry, setExpiry] = useState<ExpiryOption>('24hours');
   const [maxDownloads, setMaxDownloads] = useState<string>('');
-  const [requiresApproval, setRequiresApproval] = useState(false);
+  const [requiresApproval, setRequiresApproval] = useState(true); // default ON for security
+  const [allowEditing, setAllowEditing] = useState(false);
+  const [allowViewing, setAllowViewing] = useState(true);
+  const [allowDownloading, setAllowDownloading] = useState(true);
+
+  // Upload state
   const [uploading, setUploading] = useState(false);
-  const [scanStatus, setScanStatus] = useState<'idle' | 'scanning' | 'safe' | 'blocked'>('idle');
-  const [scanMessage, setScanMessage] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
   const [result, setResult] = useState<UploadResult | null>(null);
   const [uploadError, setUploadError] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [allowEditing, setAllowEditing] = useState(false);
-  const [allowViewing, setAllowViewing] = useState(true);
-  const [allowDownloading, setAllowDownloading] = useState(true);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // ——— FILE SCANNING ———
   const processFile = useCallback(async (file: File) => {
     setSelectedFile(file);
     setScanStatus('scanning');
-    setScanMessage(t('scanningThreats'));
+    setScanMessage('HEURISTIC ANALYSIS IN PROGRESS...');
     setResult(null);
     setUploadError(false);
 
     const scanResult = await scanFile(file);
-    if (!scanResult.safe) {
-      setScanStatus('blocked');
-      setScanMessage(scanResult.reason || t('uploadBlockedUnsafe'));
+
+    if (scanResult.illegal) {
+      setScanStatus('illegal');
+      setScanMessage(`ILLEGAL CONTENT DETECTED — SHARING BLOCKED. ${scanResult.reason || ''}`);
       playSiren();
-      
-      // Log security threat
       if (user) {
-        await supabase.from('security_logs').insert({
-          user_id: user.id,
-          file_name: file.name,
-          threat_count: scanResult.threatCount,
-          threat_details: scanResult.threats
-        });
+        try {
+          await supabase.from('security_logs').insert({
+            user_id: user.id,
+            file_name: file.name,
+            threat_count: scanResult.threatCount,
+            threat_details: scanResult.threats,
+          });
+        } catch { /* table may not exist yet */ }
         onUploadComplete?.();
       }
       return;
     }
 
-    // Additional content moderation for images (nudity/adult content)
+    if (!scanResult.safe) {
+      setScanStatus('blocked');
+      setScanMessage(scanResult.reason || 'SECURITY BREACH PREVENTED.');
+      playSiren();
+      if (user) {
+        try {
+          await supabase.from('security_logs').insert({
+            user_id: user.id,
+            file_name: file.name,
+            threat_count: scanResult.threatCount,
+            threat_details: scanResult.threats,
+          });
+        } catch { /* table may not exist yet */ }
+        onUploadComplete?.();
+      }
+      return;
+    }
+
     const nudityResult = await scanImageForNudity(file);
     if (!nudityResult.safe) {
       setScanStatus('blocked');
-      setScanMessage(nudityResult.reason || t('uploadBlockedUnsafe'));
+      setScanMessage(nudityResult.reason || 'RESTRICTED VISUAL CONTENT DETECTED.');
       playSiren();
-
-      // Log security threat (nudity/content violation)
       if (user) {
-        await supabase.from('security_logs').insert({
-          user_id: user.id,
-          file_name: file.name,
-          threat_count: 1,
-          threat_details: [nudityResult.reason || 'Adult content detected']
-        });
+        try {
+          await supabase.from('security_logs').insert({
+            user_id: user.id,
+            file_name: file.name,
+            threat_count: 1,
+            threat_details: [nudityResult.reason || 'Adult content detected'],
+          });
+        } catch { /* table may not exist yet */ }
         onUploadComplete?.();
       }
       return;
     }
 
     setScanStatus('safe');
-    setScanMessage(t('scanPassed'));
-  }, [t, user]);
+    setScanMessage('INTEGRITY VERIFIED. READY FOR SECURE TRANSIT.');
+    toast.success('File integrity verified.');
+  }, [user, onUploadComplete]);
+
+  // ——— LINK SCANNING ———
+  const scanLink = useCallback(() => {
+    if (!linkInput.trim()) return;
+    setLinkScanStatus('scanning');
+    setLinkScanMessage('SCANNING URL FOR THREATS...');
+
+    // Small artificial delay for UX + async fetch
+    setTimeout(async () => {
+      try {
+        const result = await scanUrl(linkInput.trim());
+
+      if (result.illegal) {
+        setLinkScanStatus('illegal');
+        setLinkScanMessage(`ILLEGAL LINK DETECTED — CANNOT BE SHARED. ${result.reason || ''}`);
+        playSiren();
+        toast.error('Illegal URL detected. This link cannot be shared.');
+        return;
+      }
+
+      if (!result.safe) {
+        setLinkScanStatus('blocked');
+        setLinkScanMessage(result.reason || 'SUSPICIOUS URL PATTERN DETECTED.');
+        toast.error('Unsafe URL detected. Sharing blocked.');
+        return;
+      }
+
+      setLinkScanStatus('safe');
+      setLinkScanMessage('URL INTEGRITY VERIFIED. READY TO SECURE.');
+      toast.success('URL verified and safe to share.');
+      } catch (err) {
+        console.error("Link scan error", err);
+        setLinkScanStatus('blocked');
+        setLinkScanMessage('ERROR SCANNING URL.');
+        toast.error('Failed to scan URL due to an error.');
+      }
+    }, 1200);
+  }, [linkInput]);
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -121,6 +200,20 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
     if (file) processFile(file);
   };
 
+  const handleTabSwitch = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    setResult(null);
+    setUploadError(false);
+    setScanStatus('idle');
+    setScanMessage('');
+    setLinkScanStatus('idle');
+    setLinkScanMessage('');
+    setSelectedFile(null);
+    setLinkInput('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // ——— FILE UPLOAD ———
   const handleUpload = async () => {
     if (!selectedFile || !user || scanStatus !== 'safe' || !password.trim()) return;
 
@@ -128,23 +221,20 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
     setUploadProgress(10);
 
     try {
-      // Encrypt file client-side
       setUploadProgress(20);
       const { encryptedData, iv, keyStr } = await encryptFile(selectedFile);
       setUploadProgress(50);
 
-      // Upload encrypted blob
       const encryptedFileName = `${user.id}/${Date.now()}-${Math.random().toString(36).slice(2)}.enc`;
       const encryptedBlob = new Blob([encryptedData], { type: 'application/octet-stream' });
 
-      const { error: uploadError } = await supabase.storage
+      const { error: storageError } = await supabase.storage
         .from('encrypted-files')
         .upload(encryptedFileName, encryptedBlob);
 
-      if (uploadError) throw uploadError;
+      if (storageError) throw new Error(`STORAGE_FAILED: ${storageError.message}`);
       setUploadProgress(70);
 
-      // Save file metadata
       const { data: fileRecord, error: dbError } = await supabase
         .from('encrypted_files')
         .insert({
@@ -155,15 +245,14 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
           file_type: selectedFile.type || 'application/octet-stream',
           storage_path: encryptedFileName,
           iv,
-          encrypted_key: keyStr,
+          encrypted_key: 'E2EE_SECURED_IN_URL_HASH',
         })
         .select()
         .single();
 
-      if (dbError) throw dbError;
+      if (dbError) throw new Error(`DB_FILES_FAILED: ${dbError.message}`);
       setUploadProgress(85);
 
-      // Create share link
       const expiryDate = getExpiryDate(expiry);
       const passwordHash = password ? await hashPassword(password) : null;
       const maxDl = maxDownloads ? parseInt(maxDownloads) : null;
@@ -181,24 +270,87 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
         .select()
         .single();
 
-      if (shareError) throw shareError;
-      
-      // Save the recipient permissions to localStorage
+      if (shareError) throw new Error(`DB_SHARE_FAILED: ${shareError.message}`);
+
       setRecipientPermissions(fileRecord.id, {
         canView: allowViewing,
         canDownload: allowDownloading,
-        canEdit: allowEditing
+        canEdit: allowEditing,
       });
 
       setUploadProgress(100);
 
-      const shareUrl = `${window.location.origin}/share/${shareLink.token}`;
-      setResult({ shareUrl, token: shareLink.token });
+      const permsStr = encodePermissions({ canView: allowViewing, canDownload: allowDownloading, canEdit: allowEditing });
+      const shareUrl = `${window.location.origin}/share/${shareLink.token}#${keyStr}&${permsStr}`;
+      setResult({ shareUrl, token: shareLink.token, type: 'file' });
+      toast.success(requiresApproval ? 'Secure link created. Awaiting your approval.' : 'Zero-knowledge bridge established.');
       onUploadComplete?.();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Upload failed:', err);
       setUploadError(true);
-      setScanMessage(t('uploadFailed'));
+      setScanMessage(err.message || 'TRANSMISSION FAILURE.');
+      toast.error(`Upload failed: ${err.message || 'Unknown error'}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // ——— LINK SHARE ———
+  const handleLinkShare = async () => {
+    if (!user || linkScanStatus !== 'safe' || !password.trim() || !linkInput.trim()) return;
+
+    setUploading(true);
+    setUploadProgress(30);
+
+    try {
+      const expiryDate = getExpiryDate(expiry);
+      const passwordHash = password ? await hashPassword(password) : null;
+      const maxDl = maxDownloads ? parseInt(maxDownloads) : null;
+
+      // Store URL as a "file" with type "url" for simplicity
+      const { data: fileRecord, error: dbError } = await supabase
+        .from('encrypted_files')
+        .insert({
+          user_id: user.id,
+          original_name: linkInput.trim(),
+          encrypted_name: `url_share_${Date.now()}`,
+          file_size: 0,
+          file_type: 'text/uri-list',
+          storage_path: `url::${linkInput.trim()}`,
+          iv: 'URL_NO_ENCRYPTION',
+          encrypted_key: 'URL_SHARE',
+        })
+        .select()
+        .single();
+
+      if (dbError) throw new Error(`DB_LINK_FAILED: ${dbError.message}`);
+      setUploadProgress(70);
+
+      const { data: shareLink, error: shareError } = await supabase
+        .from('share_links')
+        .insert({
+          file_id: fileRecord.id,
+          user_id: user.id,
+          password_hash: passwordHash,
+          expires_at: expiryDate?.toISOString() || null,
+          max_downloads: maxDl,
+          is_active: !requiresApproval,
+        })
+        .select()
+        .single();
+
+      if (shareError) throw new Error(`DB_SHARE_FAILED: ${shareError.message}`);
+
+      setUploadProgress(100);
+      const shareUrl = `${window.location.origin}/share/${shareLink.token}`;
+      setResult({ shareUrl, token: shareLink.token, type: 'link' });
+      toast.success(requiresApproval ? 'Link secured. Awaiting your approval.' : 'Secure URL bridge established.');
+      onUploadComplete?.();
+    } catch (err: any) {
+      console.error('Link share failed:', err);
+      setUploadError(true);
+      setLinkScanMessage(err.message || 'TRANSMISSION FAILURE.');
+      toast.error(`Failed: ${err.message || 'Unknown error'}`);
     } finally {
       setUploading(false);
     }
@@ -208,6 +360,7 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
     if (result) {
       navigator.clipboard.writeText(result.shareUrl);
       setCopied(true);
+      toast.success('Secure link copied to clipboard.');
       setTimeout(() => setCopied(false), 2000);
     }
   };
@@ -222,140 +375,247 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
     setExpiry('24hours');
     setMaxDownloads('');
     setUploadProgress(0);
-    setRequiresApproval(false);
+    setRequiresApproval(true);
     setAllowEditing(false);
     setAllowViewing(true);
     setAllowDownloading(true);
+    setLinkInput('');
+    setLinkScanStatus('idle');
+    setLinkScanMessage('');
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  return (
-    <div className="space-y-4">
-      {/* Result */}
-      {result ? (
-        <div className="p-6 rounded-xl border border-primary/30 bg-primary/5 space-y-4">
-          <div className="flex items-center gap-2 text-cyber">
-            <CheckCircle className="w-5 h-5" />
-            <span className="font-display font-semibold text-lg">{t('fileUploaded')}</span>
+  const isIllegalState = scanStatus === 'illegal' || linkScanStatus === 'illegal';
+  const isBlockedState = scanStatus === 'blocked' || linkScanStatus === 'blocked';
+  const currentSafe = activeTab === 'file' ? scanStatus === 'safe' : linkScanStatus === 'safe';
+
+  // ——— SUCCESS VIEW ———
+  if (result) {
+    return (
+      <div className="animate-reveal-up">
+        <div className="glass-dark p-10 rounded-[2.5rem] border border-emerald-500/20 shadow-2xl relative overflow-hidden">
+          <div className="absolute top-0 right-0 w-32 h-32 bg-emerald-500/5 rounded-full blur-[60px]" />
+          <div className="flex items-center gap-4 mb-8">
+            <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 flex items-center justify-center shadow-lg shadow-emerald-500/10">
+              <CheckCircle className="w-7 h-7 text-emerald-500" />
+            </div>
+            <div>
+              <h3 className="font-display font-black text-xl italic luxury-text">SECURE {result.type === 'file' ? 'FILE' : 'LINK'} DEPLOYMENT.</h3>
+              <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                {requiresApproval ? '⚠ Awaiting Owner Approval • Receiver cannot access yet' : 'E2EE Tunnel Active • Broadcast Ready'}
+              </p>
+            </div>
           </div>
-          <p className="text-sm text-muted-foreground">{t('shareThisLink')}</p>
-          <div className="flex gap-2">
-            <input
-              readOnly
-              value={result.shareUrl}
-              className="flex-1 px-3 py-2 rounded-lg bg-secondary border border-border text-sm text-foreground font-mono-cyber truncate"
-            />
-            <button
-              onClick={copyLink}
-              className={`px-4 py-2 rounded-lg font-display font-semibold text-sm transition-all ${
-                copied
-                  ? 'bg-primary/20 text-cyber border border-primary/30'
-                  : 'bg-primary text-primary-foreground glow hover:bg-primary/90'
-              }`}
-            >
-              {copied ? t('copied') : t('copy')}
+
+          {requiresApproval && (
+            <div className="mb-6 p-4 rounded-2xl bg-orange-500/10 border border-orange-500/20 flex items-center gap-3">
+              <AlertTriangle className="w-5 h-5 text-orange-500 shrink-0" />
+              <p className="text-xs font-bold text-orange-400">
+                The receiver cannot access this content until you approve the request from your Dashboard.
+              </p>
+            </div>
+          )}
+
+          <div className="space-y-6">
+            <div>
+              <label className="block text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-3 ml-1">Secure Bridge Link</label>
+              <div className="flex gap-2">
+                <div className="relative flex-1">
+                  <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground/30" />
+                  <input
+                    readOnly
+                    value={result.shareUrl}
+                    className="w-full bg-secondary/50 border border-white/5 rounded-xl py-4 pl-12 pr-4 text-xs font-mono text-foreground focus:outline-none"
+                  />
+                </div>
+                <button
+                  onClick={copyLink}
+                  className={`px-8 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all ${
+                    copied ? 'bg-emerald-500 text-white' : 'bg-primary text-primary-foreground hover:scale-105 active:scale-95 shadow-lg shadow-primary/20'
+                  }`}
+                >
+                  {copied ? 'Copied' : 'Extract'}
+                </button>
+              </div>
+            </div>
+            <button onClick={reset} className="w-full py-4 rounded-xl bg-secondary/50 hover:bg-secondary border border-white/5 text-[10px] font-black uppercase tracking-widest text-muted-foreground transition-all flex items-center justify-center gap-3">
+              <Upload className="w-4 h-4" />
+              Initiate New Transit
             </button>
           </div>
-          <button onClick={reset} className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-            {t('uploadAnother')}
-          </button>
         </div>
-      ) : (
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <input ref={fileInputRef} type="file" onChange={handleFileSelect} className="hidden" accept="*" />
+
+      {/* ——— Tab Switcher ——— */}
+      <div className="flex gap-2 p-1.5 rounded-2xl bg-secondary/50 border border-white/5">
+        {([['file', 'Secure File', Upload], ['link', 'Secure Link', Link2]] as [ActiveTab, string, any][]).map(([tab, label, Icon]) => (
+          <button
+            key={tab}
+            onClick={() => handleTabSwitch(tab)}
+            className={`flex-1 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 transition-all ${
+              activeTab === tab ? 'bg-primary text-primary-foreground shadow-lg shadow-primary/20' : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* ——— FILE TAB ——— */}
+      {activeTab === 'file' && (
         <>
-          {/* Drop zone */}
-          <input
-            ref={fileInputRef}
-            type="file"
-            onChange={handleFileSelect}
-            className="hidden"
-            accept="*"
-          />
           {!selectedFile ? (
             <div
               onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
               onDragLeave={() => setDragOver(false)}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`relative border-2 border-dashed rounded-xl p-10 text-center cursor-pointer transition-all ${
-                dragOver
-                  ? 'border-primary bg-primary/10 glow'
-                  : 'border-border hover:border-primary/50 hover:bg-primary/5'
+              className={`group relative border-2 border-dashed rounded-[2.5rem] py-16 px-10 text-center cursor-pointer transition-all duration-500 ${
+                dragOver ? 'border-primary bg-primary/5 shadow-2xl scale-[1.02]' : 'border-white/10 hover:border-primary/40 hover:bg-white/[0.02]'
               }`}
             >
-              <Upload className={`w-12 h-12 mx-auto mb-3 ${dragOver ? 'text-cyber' : 'text-muted-foreground'}`} />
-              <p className="font-display font-semibold text-foreground mb-1">{t('dropFile')}</p>
-              <p className="text-xs text-muted-foreground font-mono-cyber">{t('dropTip')}</p>
-              <div className="absolute top-3 right-3 flex items-center gap-1 text-xs text-cyber font-mono-cyber">
-                <Shield className="w-3 h-3" />
-                <span>{t('scanned')}</span>
+              <div className="absolute inset-0 bg-gradient-to-tr from-primary/5 via-transparent to-accent/5 opacity-0 group-hover:opacity-100 transition-opacity rounded-[2.5rem]" />
+              <div className="relative z-10">
+                <div className={`w-24 h-24 rounded-[2rem] mx-auto mb-8 flex items-center justify-center transition-all duration-500 ${
+                  dragOver ? 'bg-primary text-primary-foreground scale-110 rotate-12 shadow-2xl' : 'bg-secondary text-muted-foreground group-hover:scale-105 group-hover:bg-primary/10 group-hover:text-primary'
+                }`}>
+                  {dragOver ? <Zap className="w-10 h-10 animate-pulse" /> : <Upload className="w-10 h-10" />}
+                </div>
+                <h2 className="font-display font-black text-2xl italic mb-3 luxury-text">SECURE VAULT INGESTION.</h2>
+                <p className="text-muted-foreground font-medium text-sm mb-6 max-w-xs mx-auto">Drop payload here. Files are scanned for threats & illegal content before sharing.</p>
+                <div className="flex items-center justify-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                  <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Threat + Illegal Content Scanning Active</span>
+                </div>
               </div>
             </div>
           ) : (
-            <div className="p-4 rounded-xl border border-border bg-card space-y-3">
+            <div className="space-y-4">
               {/* File info */}
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-secondary flex items-center justify-center">
-                  <File className="w-5 h-5 text-muted-foreground" />
+              <div className="glass-dark p-6 rounded-[2rem] border border-white/10 shadow-xl relative overflow-hidden group">
+                <div className="flex items-center gap-5 relative z-10">
+                  <div className="w-16 h-16 rounded-2xl bg-secondary flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                    <File className="w-8 h-8 text-primary/40" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <h4 className="font-display font-black text-lg italic truncate luxury-text">{selectedFile.name}</h4>
+                    <p className="text-xs font-bold text-muted-foreground">{(selectedFile.size / 1024).toFixed(1)} KB</p>
+                  </div>
+                  <button onClick={reset} className="p-3 rounded-xl bg-secondary hover:bg-destructive/10 hover:text-destructive transition-all">
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
-                <div className="flex-1 min-w-0">
-                  <p className="font-medium text-foreground truncate text-sm">{selectedFile.name}</p>
-                  <p className="text-xs text-muted-foreground">{(selectedFile.size / 1024).toFixed(1)} KB</p>
+                <div className={`mt-5 p-4 rounded-2xl border flex items-center gap-4 transition-all ${
+                  scanStatus === 'scanning' ? 'bg-secondary/50 border-white/5 animate-pulse' :
+                  scanStatus === 'safe' ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-500' :
+                  scanStatus === 'illegal' ? 'bg-red-900/20 border-red-500/40 text-red-400' :
+                  'bg-destructive/5 border-destructive/20 text-destructive'
+                }`}>
+                  {scanStatus === 'scanning' ? <Activity className="w-5 h-5 animate-spin" /> :
+                   scanStatus === 'safe' ? <ShieldCheck className="w-5 h-5" /> :
+                   scanStatus === 'illegal' ? <AlertOctagon className="w-5 h-5 animate-pulse" /> :
+                   <ShieldAlert className="w-5 h-5" />}
+                  <span className="text-[10px] font-black uppercase tracking-widest">{scanMessage}</span>
                 </div>
-                <button onClick={reset} className="text-muted-foreground hover:text-foreground">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
 
-              {/* Scan status */}
-              <div className={`flex items-center gap-2 p-3 rounded-lg text-sm ${
-                scanStatus === 'scanning' ? 'bg-secondary text-muted-foreground' :
-                scanStatus === 'safe' ? 'bg-primary/10 border border-primary/20 text-cyber' :
-                scanStatus === 'blocked' ? 'bg-destructive/10 border border-destructive/30 text-destructive' : ''
-              }`}>
-                {uploadError && (
-                  <div className="flex flex-col gap-1 text-destructive">
-                    <div className="flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4" />
-                      <span className="font-bold uppercase tracking-wider">Upload Failed (Technical Error)</span>
+                {/* Illegal content hard-block */}
+                {scanStatus === 'illegal' && (
+                  <div className="mt-4 p-4 rounded-2xl bg-red-950/40 border border-red-500/30">
+                    <div className="flex items-center gap-3 mb-2">
+                      <Ban className="w-5 h-5 text-red-500" />
+                      <span className="text-[10px] font-black uppercase tracking-widest text-red-400">SECURITY VIOLATION — SHARING PERMANENTLY BLOCKED</span>
                     </div>
-                    <span className="text-xs opacity-90">{scanMessage}. Please check your connection or storage settings.</span>
+                    <p className="text-[9px] text-red-500/60 font-mono uppercase tracking-wider">This file has been flagged for containing illegal content markers. Incident has been logged.</p>
                   </div>
                 )}
-                {scanStatus === 'blocked' && (
-                  <div className="flex flex-col gap-1 text-destructive">
-                    <div className="flex items-center gap-2">
-                      <Shield className="w-4 h-4" />
-                      <span className="font-bold uppercase tracking-wider">Security Blocked (Illegal Content)</span>
-                    </div>
-                    <span className="text-xs opacity-90">{scanMessage}</span>
-                  </div>
-                )}
-                {scanStatus === 'scanning' && <Loader2 className="w-4 h-4 animate-spin" />}
-                {scanStatus === 'safe' && !uploadError && <CheckCircle className="w-4 h-4" />}
-                {!uploadError && scanStatus !== 'blocked' && <span>{scanMessage}</span>}
               </div>
             </div>
           )}
+        </>
+      )}
 
-          {/* Options */}
-          {selectedFile && scanStatus === 'safe' && (
-            <div className="space-y-3 p-4 rounded-xl border border-border bg-card">
-              <h3 className="font-display font-semibold text-foreground text-sm uppercase tracking-widest">{t('shareSettings')}</h3>
+      {/* ——— LINK TAB ——— */}
+      {activeTab === 'link' && (
+        <div className="space-y-4">
+          <div className="glass-dark p-8 rounded-[2rem] border border-white/10 shadow-xl space-y-5">
+            <div>
+              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-3 flex items-center gap-2">
+                <Link2 className="w-3.5 h-3.5" /> URL to Share
+              </label>
+              <div className="flex gap-3">
+                <input
+                  type="url"
+                  value={linkInput}
+                  onChange={(e) => { setLinkInput(e.target.value); setLinkScanStatus('idle'); setLinkScanMessage(''); }}
+                  placeholder="https://example.com/document"
+                  className="flex-1 bg-secondary/50 border border-white/5 rounded-xl py-4 px-5 text-sm font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+                <button
+                  onClick={scanLink}
+                  disabled={!linkInput.trim() || linkScanStatus === 'scanning'}
+                  className="px-6 rounded-xl bg-primary text-primary-foreground font-black text-[10px] uppercase tracking-widest hover:scale-105 transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-lg shadow-primary/20"
+                >
+                  {linkScanStatus === 'scanning' ? <Loader2 className="w-4 h-4 animate-spin" /> : 'SCAN'}
+                </button>
+              </div>
+            </div>
 
-              {/* Expiry */}
+            {linkScanStatus !== 'idle' && (
+              <div className={`p-4 rounded-2xl border flex items-center gap-4 transition-all ${
+                linkScanStatus === 'scanning' ? 'bg-secondary/50 border-white/5 animate-pulse' :
+                linkScanStatus === 'safe' ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-500' :
+                linkScanStatus === 'illegal' ? 'bg-red-900/20 border-red-500/40 text-red-400' :
+                'bg-destructive/5 border-destructive/20 text-destructive'
+              }`}>
+                {linkScanStatus === 'scanning' ? <Activity className="w-5 h-5 animate-spin" /> :
+                 linkScanStatus === 'safe' ? <ShieldCheck className="w-5 h-5" /> :
+                 linkScanStatus === 'illegal' ? <AlertOctagon className="w-5 h-5 animate-pulse" /> :
+                 <ShieldAlert className="w-5 h-5" />}
+                <span className="text-[10px] font-black uppercase tracking-widest">{linkScanMessage}</span>
+              </div>
+            )}
+
+            {linkScanStatus === 'illegal' && (
+              <div className="p-4 rounded-2xl bg-red-950/40 border border-red-500/30">
+                <div className="flex items-center gap-3 mb-2">
+                  <Ban className="w-5 h-5 text-red-500" />
+                  <span className="text-[10px] font-black uppercase tracking-widest text-red-400">ILLEGAL LINK — CANNOT BE SHARED</span>
+                </div>
+                <p className="text-[9px] text-red-500/60 font-mono uppercase tracking-wider">This URL has been identified as pointing to illegal or malicious content. Sharing is permanently blocked.</p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ——— SECURITY PROTOCOLS (shared settings) ——— */}
+      {currentSafe && (
+        <div className="glass-dark p-10 rounded-[3rem] border border-white/10 shadow-2xl space-y-10 animate-reveal-up">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display font-black text-xl italic luxury-text">SECURITY PROTOCOLS.</h3>
+            <Fingerprint className="w-6 h-6 text-primary/50" />
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-10">
+            <div className="space-y-6">
               <div>
-                <label className="flex items-center gap-1.5 text-xs font-mono-cyber text-muted-foreground mb-2 uppercase tracking-widest">
-                    <Clock className="w-3 h-3" /> {t('expiryTime')}
+                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
+                  <Clock className="w-3.5 h-3.5" /> Expiry Threshold
                 </label>
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 gap-3">
                   {EXPIRY_OPTIONS.map((opt) => (
                     <button
                       key={opt.value}
                       onClick={() => setExpiry(opt.value)}
-                      className={`px-2 py-1.5 rounded-lg text-xs font-display font-semibold transition-all ${
-                        expiry === opt.value
-                          ? 'bg-primary text-primary-foreground glow'
-                          : 'bg-secondary text-muted-foreground hover:text-foreground'
+                      className={`py-3 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${
+                        expiry === opt.value ? 'bg-primary text-primary-foreground shadow-lg shadow-primary/20' : 'bg-secondary/50 text-muted-foreground hover:bg-secondary'
                       }`}
                     >
                       {opt.label}
@@ -364,128 +624,97 @@ export default function FileUploader({ onUploadComplete }: FileUploaderProps) {
                 </div>
               </div>
 
-              {/* Max downloads */}
               <div>
-                <label className="flex items-center gap-1.5 text-xs font-mono-cyber text-muted-foreground mb-2 uppercase tracking-widest">
-                    <Hash className="w-3 h-3" /> {t('maxDownloadsOptional')}
+                <label className="text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
+                  <Hash className="w-3.5 h-3.5" /> Max Retrievals
                 </label>
                 <input
                   type="number"
                   value={maxDownloads}
                   onChange={(e) => setMaxDownloads(e.target.value)}
-                  placeholder="Unlimited"
-                  min="1"
-                  className="w-full px-3 py-2 rounded-lg bg-secondary border border-border text-foreground placeholder-muted-foreground focus:outline-none focus:border-primary text-sm"
+                  placeholder="UNLIMITED"
+                  className="w-full bg-secondary/50 border border-white/5 rounded-xl py-4 px-5 text-xs font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
                 />
               </div>
+            </div>
 
-              {/* Consent requirement */}
-              <div className="flex items-start gap-2 mb-3">
-                <input
-                  id="consent"
-                  type="checkbox"
-                  checked={requiresApproval}
-                  onChange={(e) => setRequiresApproval(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded border-border bg-secondary text-primary focus:ring-primary"
-                />
-                <label htmlFor="consent" className="text-xs font-mono-cyber text-muted-foreground">
-                  Require recipient approval before the file can be downloaded.
-                </label>
-              </div>
-
-              {/* Allow Editing */}
-              <div className="flex items-start gap-2">
-                <input
-                  id="allowEditing"
-                  type="checkbox"
-                  checked={allowEditing}
-                  onChange={(e) => setAllowEditing(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded border-border bg-secondary text-primary focus:ring-primary"
-                />
-                <label htmlFor="allowEditing" className="text-xs font-mono-cyber text-muted-foreground">
-                  Allow receivers to edit and update this file.
-                </label>
-              </div>
-
-              {/* Allow Viewing */}
-              <div className="flex items-start gap-2">
-                <input
-                  id="allowViewing"
-                  type="checkbox"
-                  checked={allowViewing}
-                  onChange={(e) => setAllowViewing(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded border-border bg-secondary text-primary focus:ring-primary"
-                />
-                <label htmlFor="allowViewing" className="text-xs font-mono-cyber text-muted-foreground">
-                  Allow receivers to view the file in browser.
-                </label>
-              </div>
-
-              {/* Allow Downloading */}
-              <div className="flex items-start gap-2">
-                <input
-                  id="allowDownloading"
-                  type="checkbox"
-                  checked={allowDownloading}
-                  onChange={(e) => setAllowDownloading(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded border-border bg-secondary text-primary focus:ring-primary"
-                />
-                <label htmlFor="allowDownloading" className="text-xs font-mono-cyber text-muted-foreground">
-                  Allow receivers to download the file.
-                </label>
-              </div>
-
-              {/* Password */}
-              <div>
-                <label className="flex items-center gap-1.5 text-xs font-mono-cyber text-muted-foreground mb-2 uppercase tracking-widest">
-                    <Lock className="w-3 h-3" /> {t('passwordProtection')}
-                </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter a strong password (REQUIRED)"
-                  required
-                  className={`w-full px-3 py-2 rounded-lg bg-secondary border text-foreground placeholder-muted-foreground focus:outline-none text-sm transition-all ${
-                    !password.trim() ? 'border-destructive/50 ring-1 ring-destructive/20' : 'border-border focus:border-primary'
-                  }`}
-                />
-                {!password.trim() && (
-                  <p className="text-[10px] text-destructive mt-1 font-mono-cyber uppercase tracking-tighter italic">
-                    Password is required to secure your file
-                  </p>
-                )}
-              </div>
-
-              {/* Upload button */}
-              {uploading ? (
-                <div className="space-y-2">
-                  <div className="w-full bg-secondary rounded-full h-2 overflow-hidden">
-                    <div
-                      className="h-full bg-primary transition-all duration-300 rounded-full glow"
-                      style={{ width: `${uploadProgress}%` }}
-                    />
+            <div className="space-y-4">
+              <label className="text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
+                <Shield className="w-3.5 h-3.5" /> Access Rights
+              </label>
+              {[
+                { id: 'consent', label: 'Manual Approval Required', desc: 'Receiver must wait for your permission', checked: requiresApproval, set: setRequiresApproval, warning: true },
+                { id: 'view', label: 'Permit In-Browser Viewing', desc: 'Allow preview without download', checked: allowViewing, set: setAllowViewing, warning: false },
+                { id: 'down', label: 'Permit Download', desc: 'Allow saving the file locally', checked: allowDownloading, set: setAllowDownloading, warning: false },
+                { id: 'edit', label: 'Permit Editing', desc: 'Allow receiver to edit and re-upload', checked: allowEditing, set: setAllowEditing, warning: false },
+              ].map(opt => (
+                <label key={opt.id} className={`flex items-center gap-4 p-4 rounded-2xl border cursor-pointer transition-all group ${
+                  opt.warning && opt.checked ? 'bg-orange-500/10 border-orange-500/20' : 'bg-secondary/30 border-white/5 hover:bg-secondary/50'
+                }`}>
+                  <input type="checkbox" checked={opt.checked} onChange={(e) => opt.set(e.target.checked)} className="hidden" />
+                  <div className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all shrink-0 ${
+                    opt.checked ? (opt.warning ? 'bg-orange-500 border-orange-500' : 'bg-primary border-primary') : 'border-white/10 group-hover:border-primary/50'
+                  }`}>
+                    {opt.checked && <CheckCircle className="w-4 h-4 text-white" />}
                   </div>
-                  <p className="text-xs text-center text-muted-foreground font-mono-cyber">
-                    {uploadProgress < 50 ? t('encrypting') : uploadProgress < 80 ? t('uploading') : t('finalizing')}
-                  </p>
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-foreground/80">{opt.label}</span>
+                    <p className="text-[8px] text-muted-foreground mt-0.5">{opt.desc}</p>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-6 border-t border-white/5">
+            <label className="text-[10px] font-black uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5" /> Encryption Cipher (Required)
+            </label>
+            <div className="relative">
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••••••"
+                className={`w-full bg-secondary/50 border rounded-2xl py-5 px-6 text-sm font-mono text-foreground focus:outline-none transition-all ${
+                  !password.trim() ? 'border-destructive/30' : 'border-white/5 focus:border-primary/50'
+                }`}
+              />
+              {!password.trim() && (
+                <div className="absolute right-5 top-1/2 -translate-y-1/2 flex items-center gap-2 text-destructive animate-pulse">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span className="text-[8px] font-black uppercase tracking-widest italic">Cipher Missing</span>
                 </div>
-              ) : (
-                <button
-                  onClick={handleUpload}
-                  disabled={!password.trim()}
-                  className={`w-full py-3 rounded-lg font-display font-semibold tracking-wide transition-all glow ${
-                    !password.trim() 
-                      ? 'bg-muted text-muted-foreground cursor-not-allowed opacity-50 grayscale' 
-                      : 'bg-primary text-primary-foreground hover:bg-primary/90'
-                  }`}
-                >
-                  {t('encryptAndUpload')}
-                </button>
               )}
             </div>
+          </div>
+
+          {uploading ? (
+            <div className="space-y-4">
+              <div className="h-2 w-full bg-secondary/50 rounded-full overflow-hidden">
+                <div className="h-full bg-primary transition-all duration-300" style={{ width: `${uploadProgress}%` }} />
+              </div>
+              <div className="flex justify-between items-center text-[8px] font-black uppercase tracking-widest text-muted-foreground animate-pulse">
+                <span>{uploadProgress < 50 ? 'Initializing AES-256' : uploadProgress < 85 ? 'Transmitting Segment' : 'Finalizing Hash'}</span>
+                <span>{uploadProgress}%</span>
+              </div>
+            </div>
+          ) : (
+            <button
+              onClick={activeTab === 'file' ? handleUpload : handleLinkShare}
+              disabled={!password.trim() || (!selectedFile && activeTab === 'file') || (activeTab === 'link' && !linkInput.trim())}
+              className={`w-full py-5 rounded-2xl font-black text-xs uppercase tracking-[0.3em] transition-all relative overflow-hidden group ${
+                (!password.trim()) ? 'bg-muted text-muted-foreground opacity-50 cursor-not-allowed' : 'bg-primary text-primary-foreground shadow-2xl shadow-primary/30 hover:scale-[1.02] active:scale-95'
+              }`}
+            >
+              <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/5 to-transparent -translate-x-full group-hover:translate-x-full transition-transform duration-1000" />
+              <span className="relative z-10 flex items-center justify-center gap-3">
+                <Zap className="w-5 h-5" />
+                {activeTab === 'file' ? 'Commit & Deploy File Bridge' : 'Secure & Deploy Link Bridge'}
+              </span>
+            </button>
           )}
-        </>
+        </div>
       )}
     </div>
   );

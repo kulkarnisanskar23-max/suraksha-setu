@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Shield, LogOut, Upload, File, Trash2, Share2, Download,
-  Clock, CheckCircle, XCircle, RefreshCw, Lock
+  Clock, CheckCircle, XCircle, RefreshCw, Lock, AlertTriangle, ShieldCheck, Database, Activity, Link
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
@@ -37,6 +37,12 @@ interface ShareLink {
   max_downloads: number | null;
   download_count: number;
   is_active: boolean;
+  access_requests?: {
+    id: string;
+    status: string;
+    requester_ip: string | null;
+    created_at: string;
+  }[];
 }
 
 function formatFileSize(bytes: number): string {
@@ -90,7 +96,10 @@ export default function Dashboard() {
       .from('encrypted_files')
       .select(`
         id, original_name, file_size, file_type, created_at,
-        share_links (id, token, expires_at, max_downloads, download_count, is_active)
+        share_links (
+          id, token, expires_at, max_downloads, download_count, is_active,
+          access_requests ( id, status, requester_ip, created_at )
+        )
       `)
       .order('created_at', { ascending: false });
 
@@ -108,23 +117,26 @@ export default function Dashboard() {
       setHasEditedVersion(newEdited);
     }
 
-    // Fetch security logs
-    const { data: logsData, error: logsError } = await supabase
-      .from('security_logs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(10);
+    // Fetch security logs (non-blocking - table may not exist yet)
+    try {
+      const { data: logsData, error: logsError } = await supabase
+        .from('security_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(10);
 
-    if (!logsError && logsData) setSecurityLogs(logsData as unknown as SecurityLog[]);
-    
-    // Fetch total threat count (sum)
-    const { data: sumData, error: sumError } = await supabase
-      .from('security_logs')
-      .select('threat_count');
-    
-    if (!sumError && sumData) {
-      const total = sumData.reduce((acc, curr) => acc + (curr.threat_count || 0), 0);
-      setTotalThreats(total);
+      if (!logsError && logsData) setSecurityLogs(logsData as unknown as SecurityLog[]);
+
+      const { data: sumData, error: sumError } = await supabase
+        .from('security_logs')
+        .select('threat_count');
+
+      if (!sumError && sumData) {
+        const total = sumData.reduce((acc, curr) => acc + (curr.threat_count || 0), 0);
+        setTotalThreats(total);
+      }
+    } catch {
+      // security_logs table may not be migrated yet — ignore silently
     }
     
     setLoading(false);
@@ -139,8 +151,18 @@ export default function Dashboard() {
   };
 
   const approveShareLink = async (linkId: string) => {
+    // Set link to active
     await supabase.from('share_links').update({ is_active: true }).eq('id', linkId);
+    // Update all pending requests for this link to approved
+    await supabase.from('access_requests').update({ status: 'approved' }).eq('share_link_id', linkId).eq('status', 'pending');
     await fetchFiles();
+    toast.success('Access granted and link activated.');
+  };
+
+  const denyShareLink = async (linkId: string) => {
+    await supabase.from('access_requests').update({ status: 'denied' }).eq('share_link_id', linkId).eq('status', 'pending');
+    await fetchFiles();
+    toast.error('Access request denied.');
   };
 
   const revokeShareLink = async (linkId: string) => {
@@ -215,6 +237,7 @@ export default function Dashboard() {
   const copyShareLink = (token: string) => {
     navigator.clipboard.writeText(`${window.location.origin}/share/${token}`);
     setCopiedToken(token);
+    toast.info('Link copied! For E2EE files, ensure you use the full link with key fragment generated during upload.');
     setTimeout(() => setCopiedToken(''), 2000);
   };
 
@@ -223,364 +246,343 @@ export default function Dashboard() {
     navigate('/');
   };
 
-  const activeFiles = files.filter(
-    (f) => f.share_links.some((l) => !isExpired(l) && !isPending(l)) || f.share_links.length === 0
-  );
-  const pendingFiles = files.filter((f) => f.share_links.some((l) => isPending(l)));
+  const activeFilesCount = files.filter(
+    (f) => f.share_links.some((l) => !isExpired(l) && !isPending(l))
+  ).length;
   const totalDownloads = files.reduce((acc, f) => acc + f.share_links.reduce((a, l) => a + l.download_count, 0), 0);
 
   return (
-    <div className="min-h-screen relative bg-gradient-to-br from-indigo-950 via-slate-950 to-cyan-950 text-white overflow-hidden">
-      <div className="absolute inset-0 pointer-events-none">
-        <div className="absolute -top-20 -left-20 w-72 h-72 rounded-full bg-indigo-500/30 blur-3xl animate-pulse" />
-        <div className="absolute bottom-0 right-0 w-96 h-96 rounded-full bg-cyan-500/20 blur-3xl animate-pulse" />
+    <div className="min-h-screen bg-background cyber-mesh-bg selection:bg-primary/30 text-foreground">
+      {/* Dynamic Background Elements */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden">
+        <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] rounded-full bg-primary/5 blur-[120px] animate-pulse" />
+        <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] rounded-full bg-accent/5 blur-[120px] animate-pulse" style={{ animationDelay: '2s' }} />
       </div>
-      {/* Navbar */}
-      <nav className="sticky top-0 z-40 border-b border-white/10 bg-black/30 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-primary/10 border border-primary/30 flex items-center justify-center glow">
-              <Shield className="w-5 h-5 text-cyber" />
+
+      <nav className="sticky top-0 z-50 glass-dark border-b border-white/5 px-8 py-4">
+        <div className="max-w-7xl mx-auto flex items-center justify-between">
+          <div className="flex items-center gap-4 group cursor-pointer" onClick={() => navigate('/')}>
+            <div className="w-10 h-10 rounded-xl bg-primary flex items-center justify-center shadow-lg shadow-primary/20 group-hover:scale-110 transition-transform">
+              <Shield className="w-5 h-5 text-primary-foreground" />
             </div>
-            <div>
-              <div className="font-display font-bold text-base text-gradient-cyber">SURKSHA SETU</div>
-              <div className="text-xs font-mono-cyber text-muted-foreground">{t('dashboard')}</div>
+            <div className="hidden sm:block">
+              <h1 className="font-display font-bold text-xl text-foreground tracking-tight italic">Suraksha Setu</h1>
+              <p className="text-[8px] text-muted-foreground font-black uppercase tracking-[0.2em] -mt-1">Command Dashboard</p>
             </div>
           </div>
-          <div className="flex items-center gap-3">
-            <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-secondary border border-border">
-              <div className="status-dot-active" />
-              <span className="text-xs font-mono-cyber text-muted-foreground truncate max-w-40">{user?.email}</span>
-            </div>
-            <button
-              onClick={handleSignOut}
-              className="flex items-center gap-2 px-3 py-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-secondary transition-all text-sm"
-            >
-              <LogOut className="w-4 h-4" />
-              <span className="hidden sm:inline">{t('signOut')}</span>
-            </button>
+
+          <div className="flex items-center gap-6">
+             <div className="hidden md:flex items-center gap-2 px-4 py-2 rounded-2xl bg-secondary/50 border border-white/5">
+                <div className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+                <span className="text-xs font-bold text-muted-foreground truncate max-w-[150px]">{user?.email}</span>
+             </div>
+             <div className="flex items-center gap-3">
+               <ThemeToggle />
+               <LocaleSelector />
+               <button
+                 onClick={handleSignOut}
+                 className="p-2 rounded-xl bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground transition-all border border-white/5"
+                 title={t('signOut')}
+               >
+                 <LogOut className="w-5 h-5" />
+               </button>
+             </div>
           </div>
         </div>
       </nav>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-        {/* Stats */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      <main className="relative z-10 max-w-7xl mx-auto px-8 py-12">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-8 mb-16 animate-reveal-up">
+          <div>
+            <h2 className="font-display font-black text-4xl md:text-5xl text-foreground mb-4 tracking-tight italic luxury-text">
+              OPERATIONAL <span className="text-primary">OVERVIEW.</span>
+            </h2>
+            <p className="text-muted-foreground font-medium max-w-xl">
+              Manage your encrypted bridges, monitor security logs, and maintain defensive protocols for all secure transit routes.
+            </p>
+          </div>
+          <div className="flex items-center gap-4">
+            <button
+              onClick={panicLockdown}
+              className="px-6 py-3 rounded-2xl bg-destructive text-destructive-foreground font-black text-xs uppercase tracking-widest shadow-xl shadow-destructive/20 hover:scale-105 transition-all active:scale-95 flex items-center gap-2"
+            >
+              <Lock className="w-4 h-4" />
+              Panic Lockdown
+            </button>
+            <button
+              onClick={() => setShowUploader(!showUploader)}
+              className="px-8 py-3 rounded-2xl bg-primary text-primary-foreground font-black text-xs uppercase tracking-widest shadow-xl shadow-primary/20 hover:scale-105 transition-all active:scale-95 flex items-center gap-2"
+            >
+              <Upload className="w-4 h-4" />
+              New Secure Route
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 mb-12 animate-reveal-up" style={{ animationDelay: '0.1s' }}>
           {[
-            { label: t('totalFiles'), value: files.length, icon: File, color: 'text-cyber' },
-            { label: t('activeLinks'), value: activeFiles.length, icon: Share2, color: 'text-cyber' },
-            { label: 'Threats Blocked', value: totalThreats, icon: Shield, color: 'text-destructive' },
-            { label: t('totalDownloads'), value: totalDownloads, icon: Download, color: 'text-accent-glow' },
-            { label: t('encryption'), value: 'AES-256', icon: Lock, color: 'text-cyber' },
-          ].map((stat) => (
-            <div key={stat.label} className="p-4 rounded-2xl border border-white/20 bg-white/10 backdrop-blur-md shadow-sm">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-mono-cyber text-muted-foreground tracking-widest uppercase">{stat.label}</span>
-                <stat.icon className={`w-4 h-4 ${stat.color}`} />
-              </div>
-              <div className={`font-display font-bold text-2xl ${stat.color}`}>{stat.value}</div>
+            { label: 'Active Bridges', value: activeFilesCount, icon: Link, color: 'text-primary' },
+            { label: 'Total Transit', value: totalDownloads, icon: Activity, color: 'text-emerald-500' },
+            { label: 'Intercepted Threats', value: totalThreats, icon: ShieldCheck, color: 'text-orange-500' },
+            { label: 'Security Level', value: 'Quantum', icon: Lock, color: 'text-indigo-500' },
+          ].map((stat, i) => (
+            <div key={stat.label} className="p-8 rounded-[2.5rem] bg-card border border-border/50 hover:border-primary/30 transition-all group relative overflow-hidden">
+               <div className="absolute top-0 right-0 w-32 h-32 bg-primary/5 rounded-full blur-3xl group-hover:bg-primary/10 transition-colors" />
+               <div className={`w-12 h-12 rounded-2xl bg-secondary flex items-center justify-center mb-6 group-hover:scale-110 transition-transform ${stat.color}`}>
+                 <stat.icon className="w-6 h-6" />
+               </div>
+               <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground mb-1">{stat.label}</p>
+               <h4 className="text-3xl font-display font-black text-foreground">{stat.value}</h4>
             </div>
           ))}
         </div>
 
-        {/* Emergency lock */}
-        <div className="flex justify-end">
-          <div className="flex items-center gap-2">
-            <ThemeToggle />
-            <LocaleSelector />
-            <button
-              onClick={panicLockdown}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-destructive text-white font-semibold text-sm hover:bg-destructive/90 transition-colors"
-            >
-              <Lock className="w-4 h-4" />
-              {t('panicLockdown')}
-            </button>
-          </div>
-        </div>
-
-        {/* Upload section */}
-        <div className="rounded-xl border border-border bg-card overflow-hidden">
-          <div
-            className="flex items-center justify-between p-4 cursor-pointer hover:bg-secondary/50 transition-colors"
-            onClick={() => setShowUploader(!showUploader)}
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-lg bg-primary/10 border border-primary/20 flex items-center justify-center">
-                <Upload className="w-4 h-4 text-cyber" />
-              </div>
-              <div>
-                <h2 className="font-display font-semibold text-foreground">{t('uploadEncrypt')}</h2>
-                <p className="text-xs text-muted-foreground">{t('uploadSubtitle')}</p>
-              </div>
-            </div>
-            <div className={`w-6 h-6 rounded border border-primary/30 flex items-center justify-center text-cyber text-sm transition-transform ${showUploader ? 'rotate-45' : ''}`}>+</div>
-          </div>
-          {showUploader && (
-            <div className="p-4 border-t border-border">
-              <FileUploader onUploadComplete={() => { fetchFiles(); }} />
-            </div>
-          )}
-        </div>
-
-        {/* Security Logs Section */}
-        {securityLogs.length > 0 && (
-          <div className="rounded-xl border border-destructive/20 bg-destructive/5 overflow-hidden">
-            <div className="flex items-center justify-between p-4 border-b border-destructive/10">
-              <h2 className="font-display font-semibold text-destructive flex items-center gap-2 text-sm uppercase tracking-widest">
-                <Shield className="w-4 h-4" />
-                Security Threat Activity
-              </h2>
-            </div>
-            <div className="divide-y divide-destructive/10">
-              {securityLogs.map((log) => (
-                <div key={log.id} className="p-4 flex items-center justify-between gap-4 bg-black/10">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-foreground text-sm truncate">{log.file_name}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-destructive/20 text-destructive text-[10px] font-bold uppercase">Blocked</span>
-                    </div>
-                    <div className="flex items-center gap-3 mt-1 text-[10px] text-muted-foreground font-mono-cyber">
-                      <span>{formatDate(log.created_at)}</span>
-                      <span className="text-destructive/80">{log.threat_count} threat vectors detected</span>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1 justify-end max-w-[200px]">
-                    {log.threat_details.map((detail, i) => (
-                      <span key={i} className="text-[9px] px-1.5 py-0.5 rounded-full bg-destructive/10 border border-destructive/20 text-destructive/70 whitespace-nowrap">
-                        {detail}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
+        {showUploader && (
+          <div className="mb-12 animate-scale-in">
+            <div className="glass-dark rounded-[3rem] p-8 border border-primary/20 shadow-2xl overflow-hidden relative">
+               <div className="absolute top-0 left-0 w-full h-[2px] bg-primary/40 blur-sm animate-[scan_4s_linear_infinite]" />
+               <div className="flex justify-between items-center mb-6">
+                 <h3 className="font-display font-bold text-xl flex items-center gap-3 italic">
+                   <div className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+                   Initialize Encryption Bridge
+                 </h3>
+                 <button onClick={() => setShowUploader(false)} className="p-2 rounded-xl hover:bg-white/5 transition-colors">
+                   <XCircle className="w-5 h-5 text-muted-foreground" />
+                 </button>
+               </div>
+               <FileUploader onUploadComplete={() => { fetchFiles(); }} />
             </div>
           </div>
         )}
 
-        {/* Files list */}
-        <div className="rounded-xl border border-border bg-card overflow-hidden">
-          <div className="flex items-center justify-between p-4 border-b border-border">
-            <h2 className="font-display font-semibold text-foreground flex items-center gap-2">
-              <File className="w-4 h-4 text-cyber" />
-              {t('yourEncryptedFiles')}
-            </h2>
-            <button
-              onClick={fetchFiles}
-              className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              {t('refresh')}
-            </button>
-          </div>
+        <div className="grid lg:grid-cols-3 gap-8">
+          <div className="lg:col-span-2 space-y-6">
+            <div className="flex items-center justify-between mb-4">
+               <h3 className="font-display font-bold text-xl italic flex items-center gap-3">
+                 <Database className="w-5 h-5 text-primary" />
+                 Secure Storage Vault
+               </h3>
+               <button onClick={fetchFiles} className="text-[10px] font-black uppercase tracking-widest text-primary hover:text-primary/80 transition-colors flex items-center gap-2">
+                 <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                 Rescan Vault
+               </button>
+            </div>
 
-          {loading ? (
-            <div className="flex items-center justify-center py-12">
-              <div className="flex items-center gap-3 text-muted-foreground">
-                <div className="w-5 h-5 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
-                <span className="font-mono-cyber text-sm">{t('loadingFiles')}</span>
+            {loading ? (
+              <div className="py-20 text-center animate-pulse">
+                <Shield className="w-12 h-12 text-muted-foreground/20 mx-auto mb-4" />
+                <p className="text-sm font-bold text-muted-foreground uppercase tracking-widest">Decrypting Vault Contents...</p>
               </div>
-            </div>
-          ) : files.length === 0 ? (
-            <div className="text-center py-12">
-              <Shield className="w-12 h-12 text-muted-foreground/30 mx-auto mb-3" />
-              <p className="text-muted-foreground font-display">{t('noFiles')}</p>
-              <p className="text-xs text-muted-foreground/60 mt-1">{t('uploadFirst')}</p>
-            </div>
-          ) : (
-            <div className="divide-y divide-border">
-              {files.map((file) => {
-                const pendingLink = file.share_links.find(isPending);
-                const activeLink = file.share_links.find((l) => !isExpired(l) && !isPending(l));
-                const hasExpiredLinks = file.share_links.some((l) => isExpired(l));
-
-                return (
-                  <div key={file.id} className="p-4 hover:bg-secondary/30 transition-colors">
-                    <div className="flex items-start gap-3">
-                      <div className="w-10 h-10 rounded-lg bg-secondary border border-border flex items-center justify-center flex-shrink-0 mt-0.5">
-                        <File className="w-5 h-5 text-muted-foreground" />
-                      </div>
-
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-medium text-foreground text-sm truncate max-w-64">{file.original_name}</span>
-                          <span className="text-xs text-muted-foreground">{formatFileSize(file.file_size)}</span>
-                          {pendingLink ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-amber-700 text-xs font-mono-cyber">
-                              <Clock className="w-3 h-3" /> {t('pendingApproval')}
-                            </span>
-                          ) : activeLink ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/10 border border-primary/20 text-cyber text-xs font-mono-cyber">
-                              <div className="status-dot-active scale-75" /> {t('active')}
-                            </span>
-                          ) : hasExpiredLinks ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-destructive/10 border border-destructive/20 text-destructive text-xs font-mono-cyber">
-                              <XCircle className="w-3 h-3" /> {t('expired')}
-                            </span>
-                          ) : null}
+            ) : files.length === 0 ? (
+              <div className="p-20 rounded-[3rem] border-2 border-dashed border-border/50 text-center">
+                <Database className="w-12 h-12 text-muted-foreground/30 mx-auto mb-4" />
+                <p className="text-muted-foreground font-medium mb-6">No secure routes established yet.</p>
+                <button onClick={() => setShowUploader(true)} className="text-xs font-black uppercase tracking-widest text-primary hover:underline">Establish first route</button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {files.map((file, i) => {
+                  const pendingLink = file.share_links.find(isPending);
+                  const activeLink = file.share_links.find((l) => !isExpired(l) && !isPending(l));
+                  const hasExpiredLinks = file.share_links.some((l) => isExpired(l));
+                  
+                  return (
+                    <div key={file.id} className="p-6 rounded-[2rem] bg-card border border-border/60 hover:border-primary/30 transition-all group animate-reveal-up" style={{ animationDelay: `${0.1 + i * 0.05}s` }}>
+                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+                        <div className="flex items-center gap-6">
+                          <div className="w-16 h-16 rounded-2xl bg-secondary flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform relative">
+                            <File className="w-8 h-8 text-muted-foreground/50" />
+                            {activeLink && <div className="absolute -top-1 -right-1 w-4 h-4 bg-emerald-500 rounded-full border-4 border-card" />}
+                          </div>
+                          <div className="min-w-0">
+                            <h4 className="font-display font-bold text-lg text-foreground truncate max-w-[200px] mb-1 italic">{file.original_name}</h4>
+                            <div className="flex items-center gap-3 text-[10px] font-black uppercase tracking-widest text-muted-foreground">
+                              <span>{formatFileSize(file.file_size)}</span>
+                              <div className="w-1 h-1 rounded-full bg-border" />
+                              <span>{formatDate(file.created_at)}</span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-2">
+                              {pendingLink && (
+                                <span className="px-2 py-0.5 rounded-full bg-orange-500/10 border border-orange-500/20 text-orange-500 text-[8px] font-black uppercase tracking-widest">Awaiting Approval</span>
+                              )}
+                              {activeLink && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 text-[8px] font-black uppercase tracking-widest">Tunnel Active</span>
+                              )}
+                              {hasExpiredLinks && !activeLink && (
+                                <span className="px-2 py-0.5 rounded-full bg-destructive/10 border border-destructive/20 text-destructive text-[8px] font-black uppercase tracking-widest">Bridge Terminated</span>
+                              )}
+                            </div>
+                          </div>
                         </div>
 
-                        <div className="flex items-center gap-3 mt-1 text-xs text-muted-foreground">
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3 h-3" />
-                            {formatDate(file.created_at)}
-                          </span>
+                        <div className="flex items-center gap-3">
                           {activeLink && (
                             <>
-                              <span className="flex items-center gap-1">
-                                <Download className="w-3 h-3" />
-                                {activeLink.download_count} downloads
-                                {activeLink.max_downloads && ` / ${activeLink.max_downloads} max`}
-                              </span>
-                              {activeLink.expires_at && (
-                                <span className="flex items-center gap-1">
-                                  <Clock className="w-3 h-3" />
-                                  Expires {formatDate(activeLink.expires_at)}
-                                </span>
-                              )}
+                              <button
+                                onClick={() => copyShareLink(activeLink.token)}
+                                className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2 ${
+                                  copiedToken === activeLink.token 
+                                  ? 'bg-emerald-500 text-emerald-foreground' 
+                                  : 'bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20'
+                                }`}
+                              >
+                                {copiedToken === activeLink.token ? <CheckCircle className="w-3 h-3" /> : <Share2 className="w-3 h-3" />}
+                                {copiedToken === activeLink.token ? 'Copied' : 'Share'}
+                              </button>
+                              <button
+                                onClick={() => fetchDownloadLogs(activeLink.id)}
+                                className="px-4 py-2 rounded-xl bg-secondary text-muted-foreground border border-white/5 hover:bg-secondary/80 text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2"
+                              >
+                                <Activity className="w-3 h-3" />
+                                Logs
+                              </button>
                             </>
                           )}
-                          <span className="flex items-center gap-1 border-l border-border pl-3 ml-1">
-                            {filePermissions[file.id] ? (
-                              <span className="text-cyber flex items-center gap-1 cursor-pointer" onClick={() => handleToggleEdit(file.id)}>
-                                <CheckCircle className="w-3 h-3" /> Allow Edit: ON
-                              </span>
-                            ) : (
-                              <span className="text-muted-foreground flex items-center gap-1 cursor-pointer" onClick={() => handleToggleEdit(file.id)}>
-                                <XCircle className="w-3 h-3" /> Allow Edit: OFF
-                              </span>
-                            )}
-                          </span>
-                          {hasEditedVersion[file.id] && (
-                            <span 
-                              className="flex items-center gap-1 border-l border-border pl-3 ml-1 text-accent-glow cursor-pointer hover:underline"
-                              onClick={() => downloadEditedVersion(file.id, file.original_name)}
-                            >
-                              <File className="w-3 h-3" /> Edited Version Available
-                            </span>
-                          )}
+                          <button
+                            onClick={() => handleDelete(file.id, file.original_name)}
+                            disabled={deletingId === file.id}
+                            className="p-3 rounded-xl bg-destructive/5 text-destructive hover:bg-destructive/10 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
 
-                      {/* Actions */}
-                      <div className="flex items-center gap-2 flex-shrink-0">
-                        {pendingLink && (
-                          <>
-                            <button
-                              onClick={() => approveShareLink(pendingLink.id)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-display font-semibold bg-primary/10 text-cyber border border-primary/20 hover:bg-primary/20 transition-all"
-                            >
-                              <CheckCircle className="w-3.5 h-3.5" />
-                              {t('approve')}
-                            </button>
-                            <button
-                              onClick={() => revokeShareLink(pendingLink.id)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-display font-semibold bg-destructive/10 text-destructive border border-destructive/20 hover:bg-destructive/20 transition-all"
-                            >
-                              <XCircle className="w-3.5 h-3.5" />
-                              {t('revoke')}
-                            </button>
-                          </>
-                        )}
-                        {activeLink && (
-                          <>
-                            <button
-                              onClick={() => copyShareLink(activeLink.token)}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-display font-semibold transition-all ${
-                                copiedToken === activeLink.token
-                                  ? 'bg-primary/20 text-cyber border border-primary/30'
-                                  : 'bg-primary/10 text-cyber border border-primary/20 hover:bg-primary/20'
-                              }`}
-                            >
-                              {copiedToken === activeLink.token ? (
-                                <CheckCircle className="w-3.5 h-3.5" />
-                              ) : (
-                                <Share2 className="w-3.5 h-3.5" />
-                              )}
-                              {copiedToken === activeLink.token ? t('copied') : t('share')}
-                            </button>
-                            <button
-                              onClick={() => fetchDownloadLogs(activeLink.id)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-display font-semibold bg-secondary text-muted-foreground border border-border hover:bg-secondary/70 transition-all"
-                            >
-                              <Clock className="w-3.5 h-3.5" />
-                              {t('logs')}
-                            </button>
-                            <button
-                              onClick={() => revokeShareLink(activeLink.id)}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-display font-semibold bg-destructive/10 text-destructive border border-destructive/20 hover:bg-destructive/20 transition-all"
-                            >
-                              <XCircle className="w-3.5 h-3.5" />
-                              {t('revoke')}
-                            </button>
-                          </>
-                        )}
-                        <button
-                          onClick={() => handleDelete(file.id, file.original_name)}
-                          disabled={deletingId === file.id}
-                          className="p-2 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-all"
-                        >
-                          {deletingId === file.id ? (
-                            <div className="w-3.5 h-3.5 border-2 border-destructive/30 border-t-destructive rounded-full animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
+                      {pendingLink && (
+                        <div className="mt-6 p-4 rounded-2xl bg-orange-500/5 border border-orange-500/10 flex items-center justify-between">
+                           <div className="flex items-center gap-3">
+                             <AlertTriangle className="w-4 h-4 text-orange-500" />
+                             <span className="text-xs font-bold text-orange-500">
+                               {pendingLink.access_requests && pendingLink.access_requests.some(r => r.status === 'pending')
+                                 ? `Access Requested from ${pendingLink.access_requests.filter(r => r.status === 'pending').length} recipient(s)`
+                                 : 'Awaiting your approval to activate this link'}
+                             </span>
+                           </div>
+                           <div className="flex gap-2">
+                             <button
+                               onClick={() => approveShareLink(pendingLink.id)}
+                               className="px-3 py-1.5 rounded-lg bg-emerald-500 text-white text-[10px] font-black uppercase tracking-wider hover:bg-emerald-600 transition-colors flex items-center gap-1"
+                             >
+                               <CheckCircle className="w-3 h-3" />
+                               Approve
+                             </button>
+                             <button
+                               onClick={() => copyShareLink(pendingLink.token)}
+                               className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition-colors flex items-center gap-1 ${
+                                 copiedToken === pendingLink.token
+                                   ? 'bg-emerald-500 text-white'
+                                   : 'bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20'
+                               }`}
+                             >
+                               {copiedToken === pendingLink.token ? <CheckCircle className="w-3 h-3" /> : <Share2 className="w-3 h-3" />}
+                               {copiedToken === pendingLink.token ? 'Copied' : 'Share'}
+                             </button>
+                             <button
+                               onClick={() => denyShareLink(pendingLink.id)}
+                               className="px-3 py-1.5 rounded-lg bg-secondary text-muted-foreground border border-white/5 text-[10px] font-black uppercase tracking-wider hover:bg-secondary/80 transition-colors"
+                             >
+                               Deny
+                             </button>
+                           </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-8">
+            <div>
+               <h3 className="font-display font-bold text-xl italic flex items-center gap-3 mb-6">
+                 <Shield className="w-5 h-5 text-orange-500" />
+                 Defense Logs
+               </h3>
+               {securityLogs.length === 0 ? (
+                 <div className="p-8 rounded-[2rem] bg-secondary/30 border border-white/5 text-center">
+                    <ShieldCheck className="w-8 h-8 text-emerald-500 mx-auto mb-3 opacity-30" />
+                    <p className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Perimeter Secure</p>
+                 </div>
+               ) : (
+                 <div className="space-y-3">
+                   {securityLogs.map((log) => (
+                     <div key={log.id} className="p-4 rounded-2xl bg-card border border-border/50 hover:border-destructive/30 transition-all group">
+                        <div className="flex items-center justify-between mb-2">
+                           <span className="text-[10px] font-black text-destructive uppercase tracking-widest">{log.threat_count} THREATS BLOCKED</span>
+                           <span className="text-[8px] text-muted-foreground">{formatDate(log.created_at)}</span>
+                        </div>
+                        <h5 className="text-xs font-bold text-foreground truncate mb-2">{log.file_name}</h5>
+                        <div className="flex flex-wrap gap-1">
+                          {log.threat_details.slice(0, 3).map((d, i) => (
+                            <span key={i} className="text-[8px] px-1.5 py-0.5 rounded-full bg-destructive/10 text-destructive font-black uppercase tracking-tighter">{d}</span>
+                          ))}
+                        </div>
+                     </div>
+                   ))}
+                 </div>
+               )}
             </div>
-          )}
-        </div>
 
-        {/* Download logs modal */}
-        {logLinkId && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-            <div className="w-full max-w-lg rounded-2xl bg-card border border-border p-6 shadow-xl">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <h3 className="font-display font-semibold text-lg text-foreground">{t('logsTitle')}</h3>
-                  <p className="text-xs text-muted-foreground">{t('logsSubtitle')}</p>
-                </div>
-                <button
-                  onClick={closeLogs}
-                  className="text-muted-foreground hover:text-foreground"
-                >
-                  {t('close')}
-                </button>
-              </div>
-
-              <div className="mt-4">
-                {loadingLogs ? (
-                  <div className="flex items-center gap-2 text-muted-foreground">
-                    <div className="w-4 h-4 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
-                    {t('loadingLogs')}
-                  </div>
-                ) : downloadLogs.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">{t('logsNoData')}</p>
-                ) : (
-                  <div className="space-y-2">
-                    {downloadLogs.map((log) => (
-                      <div key={log.downloaded_at} className="flex items-center justify-between rounded-lg bg-secondary/30 px-4 py-2">
-                        <span className="text-xs font-mono-cyber text-foreground">{new Date(log.downloaded_at).toLocaleString()}</span>
-                        <span className="text-xs text-muted-foreground">
-                          {log.ip_address ?? t('unknownIp')}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+            <div className="p-8 rounded-[3rem] bg-primary/10 border border-primary/20 relative overflow-hidden group">
+               <div className="absolute top-0 right-0 w-24 h-24 bg-primary/20 rounded-full blur-2xl group-hover:scale-150 transition-transform duration-1000" />
+               <ShieldCheck className="w-10 h-10 text-primary mb-6" />
+               <h4 className="font-display font-bold text-lg mb-2 italic">Pro-Grade Defense</h4>
+               <p className="text-xs text-muted-foreground leading-relaxed font-medium">
+                 Your data is protected by AES-256 GCM encryption and automated malware signature scanning. Every link is a one-way bridge.
+               </p>
             </div>
           </div>
-        )}
-
-        {/* Security note */}
-        <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono-cyber justify-center py-2">
-          <Shield className="w-3.5 h-3.5 text-cyber" />
-          {t('securityNote') }
         </div>
+      </main>
+
+      {logLinkId && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-8">
+          <div className="absolute inset-0 bg-background/80 backdrop-blur-xl" onClick={closeLogs} />
+          <div className="relative w-full max-w-lg glass-dark rounded-[3rem] p-10 border border-white/10 shadow-2xl animate-scale-in">
+            <div className="flex items-center justify-between mb-8">
+              <div>
+                <h3 className="font-display font-black text-2xl italic luxury-text">TRANSIT LOGS.</h3>
+                <p className="text-xs text-muted-foreground uppercase font-black tracking-widest mt-1">Audit Trail for Secure Bridge</p>
+              </div>
+              <button onClick={closeLogs} className="p-3 rounded-2xl bg-secondary hover:bg-secondary/80 transition-all border border-white/5">
+                <XCircle className="w-6 h-6 text-muted-foreground" />
+              </button>
+            </div>
+
+            <div className="max-h-[40vh] overflow-y-auto space-y-3 pr-2 scrollbar-premium">
+              {loadingLogs ? (
+                 <div className="py-12 text-center animate-pulse text-xs font-black uppercase tracking-widest text-muted-foreground">Synchronizing Records...</div>
+              ) : downloadLogs.length === 0 ? (
+                <div className="py-12 text-center text-xs font-black uppercase tracking-widest text-muted-foreground opacity-50">No Transit Data Available</div>
+              ) : (
+                downloadLogs.map((log, i) => (
+                  <div key={i} className="flex items-center justify-between p-4 rounded-2xl bg-white/5 border border-white/5">
+                    <div className="flex items-center gap-3">
+                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      <span className="text-xs font-bold text-foreground">{new Date(log.downloaded_at).toLocaleString()}</span>
+                    </div>
+                    <span className="text-[10px] font-mono font-bold text-muted-foreground bg-secondary/50 px-2 py-1 rounded-lg">
+                      {log.ip_address ?? 'DETACHED_IP'}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+            
+            <button
+               onClick={closeLogs}
+               className="w-full mt-8 py-4 rounded-2xl bg-secondary hover:bg-secondary/80 text-foreground font-black text-xs uppercase tracking-widest transition-all"
+            >
+              Close Ledger
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono-cyber justify-center py-8">
+        <Shield className="w-3.5 h-3.5 text-primary" />
+        All transmissions are E2EE and monitored for integrity
       </div>
     </div>
   );

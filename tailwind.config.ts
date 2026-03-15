@@ -46,31 +46,37 @@ export default {
           DEFAULT: "hsl(var(--card))",
           foreground: "hsl(var(--card-foreground))",
         },
-        sidebar: {
-          DEFAULT: "hsl(var(--sidebar-background))",
-          foreground: "hsl(var(--sidebar-foreground))",
-          primary: "hsl(var(--sidebar-primary))",
-          "primary-foreground": "hsl(var(--sidebar-primary-foreground))",
-          accent: "hsl(var(--sidebar-accent))",
-          "accent-foreground": "hsl(var(--sidebar-accent-foreground))",
-          border: "hsl(var(--sidebar-border))",
-          ring: "hsl(var(--sidebar-ring))",
+        success: {
+          DEFAULT: "hsl(var(--success))",
+          foreground: "hsl(var(--success-foreground))",
+        },
+        warning: {
+          DEFAULT: "hsl(var(--warning))",
+          foreground: "hsl(var(--warning-foreground))",
         },
       },
       fontFamily: {
-        display: ['Rajdhani', 'sans-serif'],
+        display: ['Outfit', 'Rajdhani', 'sans-serif'],
         body: ['Inter', 'sans-serif'],
         mono: ['Space Mono', 'monospace'],
       },
       borderRadius: {
+        xl: "calc(var(--radius) + 4px)",
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
       },
+      boxShadow: {
+        'premium': '0 10px 30px -10px rgba(0, 0, 0, 0.3)',
+        'premium-hover': '0 20px 40px -15px rgba(0, 0, 0, 0.4)',
+        'glow-primary': '0 0 15px hsla(var(--primary) / 0.3)',
+        'glow-accent': '0 0 20px hsla(var(--accent) / 0.3)',
+      },
       backgroundImage: {
-        'gradient-cyber': 'linear-gradient(135deg, hsl(var(--primary)), hsl(200 100% 50%))',
-        'gradient-accent': 'linear-gradient(135deg, hsl(var(--accent)), hsl(20 100% 50%))',
-        'gradient-radial': 'radial-gradient(ellipse at center, var(--tw-gradient-stops))',
+        'gradient-premium': 'linear-gradient(135deg, hsl(var(--primary)), hsl(var(--primary) / 0.8))',
+        'gradient-cyber': 'linear-gradient(135deg, hsl(var(--primary)), hsl(185 100% 42%))',
+        'gradient-surface': 'linear-gradient(180deg, hsla(var(--background) / 0.8), hsla(var(--background) / 1))',
+        'gradient-radial': 'radial-gradient(circle at center, var(--tw-gradient-stops))',
       },
       keyframes: {
         "accordion-down": {
@@ -83,23 +89,38 @@ export default {
         },
         "float": {
           "0%, 100%": { transform: "translateY(0px)" },
-          "50%": { transform: "translateY(-8px)" },
+          "50%": { transform: "translateY(-10px)" },
         },
-        "cyber-pulse": {
-          "0%, 100%": { boxShadow: "0 0 20px hsl(185 100% 42% / 0.4)" },
-          "50%": { boxShadow: "0 0 40px hsl(185 100% 42% / 0.6)" },
+        "fade-in": {
+          from: { opacity: "0" },
+          to: { opacity: "1" },
         },
-        "fade-in-up": {
-          from: { opacity: "0", transform: "translateY(20px)" },
+        "reveal-up": {
+          from: { opacity: "0", transform: "translateY(30px)" },
           to: { opacity: "1", transform: "translateY(0)" },
+        },
+        "scale-in": {
+          from: { opacity: "0", transform: "scale(0.95)" },
+          to: { opacity: "1", transform: "scale(1)" },
+        },
+        "shimmer": {
+          "100%": { transform: "translateX(100%)" },
+        },
+        "shake": {
+          "0%, 100%": { transform: "translateX(0)" },
+          "10%, 30%, 50%, 70%, 90%": { transform: "translateX(-2px)" },
+          "20%, 40%, 60%, 80%": { transform: "translateX(2px)" },
         },
       },
       animation: {
         "accordion-down": "accordion-down 0.2s ease-out",
         "accordion-up": "accordion-up 0.2s ease-out",
-        "float": "float 3s ease-in-out infinite",
-        "cyber-pulse": "cyber-pulse 2s ease-in-out infinite",
-        "fade-in-up": "fade-in-up 0.5s ease-out forwards",
+        "float": "float 4s ease-in-out infinite",
+        "fade-in": "fade-in 0.6s ease-out forwards",
+        "reveal-up": "reveal-up 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards",
+        "scale-in": "scale-in 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards",
+        "shimmer": "shimmer 2s infinite",
+        "shake": "shake 0.5s cubic-bezier(.36,.07,.19,.97) both",
       },
     },
   },

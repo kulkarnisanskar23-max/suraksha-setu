@@ -72,6 +72,30 @@ export const toggleEditPermission = (fileId: string): boolean => {
   return newValue;
 };
 
+// --- Permission String Encoding (for URL sharing) ---
+
+export const encodePermissions = (perms: PermissionEntry): string => {
+  const v = perms.canView ? '1' : '0';
+  const d = perms.canDownload ? '1' : '0';
+  const e = perms.canEdit ? '1' : '0';
+  return `v${v}d${d}e${e}`;
+};
+
+export const decodePermissions = (str: string): PermissionEntry => {
+  const perms: PermissionEntry = { canView: true, canDownload: true, canEdit: false };
+  if (!str) return perms;
+
+  const vMatch = str.match(/v([01])/);
+  const dMatch = str.match(/d([01])/);
+  const eMatch = str.match(/e([01])/);
+
+  if (vMatch) perms.canView = vMatch[1] === '1';
+  if (dMatch) perms.canDownload = dMatch[1] === '1';
+  if (eMatch) perms.canEdit = eMatch[1] === '1';
+
+  return perms;
+};
+
 // --- Edited Files ---
 
 // Get all edited files
